@@ -1,81 +1,95 @@
-import { ApiError } from './api';
 import { vehicleTypes, vehicles } from '../shared/roles';
 import type { AddressSuggestions, Coordinates, FareQuote } from '../shared/rides';
 
-interface GoogleAutocomplete {
-  suggestions?: { placePrediction?: { text?: { text?: string } } }[];
+interface PhotonFeature {
+  geometry?: { coordinates?: [number, number] };
+  properties?: {
+    name?: string;
+    street?: string;
+    city?: string;
+    state?: string;
+    country?: string;
+  };
 }
 
-interface GoogleLocation {
-  latLng?: { latitude?: number; longitude?: number };
+interface PhotonResponse {
+  features?: PhotonFeature[];
 }
 
-interface GoogleRoutes {
-  routes?: { legs?: {
-    distanceMeters?: number;
-    duration?: string;
-    startLocation?: GoogleLocation;
-    endLocation?: GoogleLocation;
-  }[] }[];
+interface OsrmResponse {
+  code?: string;
+  routes?: { distance?: number; duration?: number }[];
 }
 
-const demoKeys = new Set(['', 'dummy', 'your_google_maps_api_key']);
-const mapsKey = () => process.env.GOOGLE_MAPS_API?.trim() ?? '';
+function formatPhotonLabel(feature: PhotonFeature): string {
+  const p = feature.properties ?? {};
+  const parts = [p.name, p.street, p.city, p.state, p.country].filter(
+    (part, idx, arr): part is string => typeof part === 'string' && part.length > 0 && arr.indexOf(part) === idx,
+  );
+  return parts.join(', ');
+}
 
-async function google<Result>(url: string, body: object, fields: string): Promise<Result> {
+async function fetchJson<T>(url: string): Promise<T | null> {
   const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Goog-Api-Key': mapsKey(),
-      'X-Goog-FieldMask': fields,
-    },
-    body: JSON.stringify(body),
+    headers: { Accept: 'application/json' },
     cache: 'no-store',
-    signal: AbortSignal.timeout(8000),
+    signal: AbortSignal.timeout(6000),
   }).catch(() => null);
-  if (!response?.ok) throw new ApiError(502, 'Google Maps could not complete the request.');
-  return response.json();
+  if (!response?.ok) return null;
+  return response.json().catch(() => null);
+}
+
+async function geocodeAddress(address: string): Promise<Coordinates | null> {
+  const data = await fetchJson<PhotonResponse>(
+    `https://photon.komoot.io/api/?q=${encodeURIComponent(address)}&limit=1`,
+  );
+  const coords = data?.features?.[0]?.geometry?.coordinates;
+  if (!coords || coords.length < 2) return null;
+  return { lat: coords[1], lng: coords[0] };
 }
 
 export async function suggestions(input: string): Promise<AddressSuggestions> {
-  if (demoKeys.has(mapsKey())) {
+  const data = await fetchJson<PhotonResponse>(
+    `https://photon.komoot.io/api/?q=${encodeURIComponent(input)}&limit=5`,
+  );
+  const addresses = (data?.features ?? [])
+    .map(formatPhotonLabel)
+    .filter((label, idx, arr) => label.length > 0 && arr.indexOf(label) === idx);
+
+  if (addresses.length === 0) {
     return { demo: true, addresses: ['Central Square', 'Metro Station', 'City Mall'].map((place) => `${input}, ${place}`) };
   }
-  const data = await google<GoogleAutocomplete>('https://places.googleapis.com/v1/places:autocomplete', { input }, 'suggestions.placePrediction.text.text');
-  const addresses = (data.suggestions ?? []).map(({ placePrediction }) => placePrediction?.text?.text)
-    .filter((address): address is string => typeof address === 'string' && address.length > 0);
   return { demo: false, addresses };
 }
 
 export async function quote(pickup: string, destination: string): Promise<FareQuote> {
-  const demo = demoKeys.has(mapsKey());
+  let demo = true;
   let distance = 5400;
   let duration = 960;
-  let pickupLocation: Coordinates | null = null;
-  let destinationLocation: Coordinates | null = null;
-  if (!demo) {
-    const data = await google<GoogleRoutes>('https://routes.googleapis.com/directions/v2:computeRoutes', {
-      origin: { address: pickup },
-      destination: { address: destination },
-      travelMode: 'DRIVE',
-    }, 'routes.legs.distanceMeters,routes.legs.duration,routes.legs.startLocation,routes.legs.endLocation');
-    const leg = data.routes?.[0]?.legs?.[0];
-    if (!leg) throw new ApiError(422, 'Google Maps could not find a driving route between the addresses.');
-    distance = leg.distanceMeters ?? 0;
-    duration = Number(leg.duration?.replace(/s$/, ''));
-    if (!Number.isFinite(duration)) throw new ApiError(502, 'Google Maps returned an incomplete route.');
-    const point = (location?: GoogleLocation) => location?.latLng
-      ? { lat: location.latLng.latitude ?? 0, lng: location.latLng.longitude ?? 0 }
-      : null;
-    pickupLocation = point(leg.startLocation);
-    destinationLocation = point(leg.endLocation);
+
+  const [pickupLocation, destinationLocation] = await Promise.all([
+    geocodeAddress(pickup),
+    geocodeAddress(destination),
+  ]);
+
+  if (pickupLocation && destinationLocation) {
+    const osrm = await fetchJson<OsrmResponse>(
+      `https://router.project-osrm.org/route/v1/driving/${pickupLocation.lng},${pickupLocation.lat};${destinationLocation.lng},${destinationLocation.lat}?overview=false`,
+    );
+    const route = osrm?.routes?.[0];
+    if (osrm?.code === 'Ok' && typeof route?.distance === 'number' && typeof route?.duration === 'number') {
+      distance = Math.round(route.distance);
+      duration = Math.round(route.duration);
+      demo = false;
+    }
   }
+
   const fares = Object.fromEntries(vehicleTypes.map((type) => {
     const rates = vehicles[type];
     const fare = Math.round(rates.base + distance / 1000 * rates.perKm + duration / 60 * rates.perMinute);
     return [type, fare];
   })) as FareQuote['fares'];
+
   return { fares, distance, duration, pickupLocation, destinationLocation, demo };
 }
 
